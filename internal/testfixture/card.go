@@ -11,6 +11,18 @@ const (
 	CARD1TrimmedSize  = 0xa000
 )
 
+// SwitchPackage returns a PFS0 directory with one byte of synthetic data.
+func SwitchPackage() []byte {
+	const name = "member.nca\x00"
+	pkg := make([]byte, 16+24+len(name)+1)
+	copy(pkg, "PFS0")
+	binary.LittleEndian.PutUint32(pkg[4:], 1)
+	binary.LittleEndian.PutUint32(pkg[8:], uint32(len(name)))
+	binary.LittleEndian.PutUint64(pkg[24:], 1)
+	copy(pkg[40:], name)
+	return pkg
+}
+
 // CARD1 returns a generated 3DS cartridge with an executable, an update
 // partition, and a uniform FF trailer. It contains no game content.
 func CARD1() []byte {

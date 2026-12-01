@@ -117,10 +117,13 @@ def build_release(root: Path, output: Path, version: str, targets: list[str]) ->
     created: list[tuple[Path, os.stat_result]] = []
     complete = False
     staging: Path | None = None
+    staging_identity: os.stat_result | None = None
     try:
-        staging = Path(tempfile.mkdtemp(prefix=".romcompressor-release-", dir=output.parent)).resolve()
-        if staging.parent != output.parent.resolve():
-            raise OSError("release staging escaped its output parent")
+        staging = Path(tempfile.mkdtemp(prefix=".romcompressor-release-", dir=output.parent.resolve()))
+        identity = staging.lstat()
+        if not stat.S_ISDIR(identity.st_mode):
+            raise OSError("release staging is not a directory")
+        staging_identity = identity
         work = staging / ".work"
         work.mkdir()
         environment = os.environ.copy()
@@ -143,15 +146,18 @@ def build_release(root: Path, output: Path, version: str, targets: list[str]) ->
                  f"-s -w -X main.version=v{version}", "-o", str(binary), "./cmd/romcompressor"],
                 cwd=root, env=target_env, check=True,
             )
+            if not matches_identity(staging, staging_identity):
+                raise OSError("release staging directory changed during build")
             archive = staging / f"romcompressor_{version}_{goos}_{label}.{extension}"
             package_archive(archive, [binary, root / "LICENSE", root / "THIRD_PARTY_NOTICES.md"])
             artifacts.append(archive)
         checksums = staging / "checksums.txt"
-        checksums.write_text(
-            "".join(f"{checksum(path)}  {path.name}\n" for path in sorted(artifacts)),
-            encoding="ascii",
-        )
+        with checksums.open("x", encoding="ascii", newline="\n") as writer:
+            for path in sorted(artifacts):
+                writer.write(f"{checksum(path)}  {path.name}\n")
         for source in [*artifacts, checksums]:
+            if not matches_identity(staging, staging_identity):
+                raise OSError("release staging directory changed during build")
             if not matches_identity(output, output_identity):
                 raise OSError("release output directory changed during build")
             destination = output / source.name
@@ -162,7 +168,7 @@ def build_release(root: Path, output: Path, version: str, targets: list[str]) ->
         complete = True
     finally:
         try:
-            if staging is not None and staging.parent == output.parent.resolve():
+            if staging is not None and staging_identity is not None and matches_identity(staging, staging_identity):
                 shutil.rmtree(staging)
         finally:
             if not complete and matches_identity(output, output_identity):

@@ -3,11 +3,26 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestSwitchDirectoryLimits(t *testing.T) {
+	for _, tc := range []struct{ count, names uint32 }{{100001, 1}, {1, 64 << 20}} {
+		var header [16]byte
+		copy(header[:], "PFS0")
+		binary.LittleEndian.PutUint32(header[4:], tc.count)
+		binary.LittleEndian.PutUint32(header[8:], tc.names)
+		fileSize := 16 + int64(tc.count)*24 + int64(tc.names)
+		err := readSwitchDirectory(t.Context(), bytes.NewReader(header[:]), fileSize, "nsz")
+		if err == nil || !strings.Contains(err.Error(), "exceeds metadata limits") {
+			t.Fatalf("directory with %d entries and %d name bytes: %v", tc.count, tc.names, err)
+		}
+	}
+}
 
 func TestSwitchStatusRequiresExplicitSuccess(t *testing.T) {
 	const success = `{"type":"summary","success":true,"errorCount":0}`

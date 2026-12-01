@@ -36,7 +36,7 @@ func Convert(ctx context.Context, source, output string, opts Options) (Result, 
 	return result, dependencyError(err)
 }
 
-func convertFile(ctx context.Context, source, output string, opts Options, playlistInputs map[string]os.FileInfo) (Result, error) {
+func convertFile(ctx context.Context, source, output string, opts Options, set *playlistSources) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
@@ -173,7 +173,7 @@ func convertFile(ctx context.Context, source, output string, opts Options, playl
 	if sidecar != nil {
 		inputs[sidecar.path] = sidecar.info
 	}
-	if err := rememberPlaylistInputs(playlistInputs, inputs); err != nil {
+	if err := set.rememberDisc(source, output, sidecar, inputs); err != nil {
 		return Result{}, err
 	}
 	var inputBytes int64
@@ -245,6 +245,11 @@ func convertFile(ctx context.Context, source, output string, opts Options, playl
 	}
 	if err := checkInputs(inputs); err != nil {
 		return Result{}, err
+	}
+	if opts.Media != "hdd" {
+		if err := sidecar.recheck(source, output); err != nil {
+			return Result{}, err
+		}
 	}
 	size, err := publish(ctx, stage.Path(), staged, output, opts.MaxOutput, companions...)
 	if err != nil {

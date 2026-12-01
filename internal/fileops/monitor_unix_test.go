@@ -36,7 +36,7 @@ func TestMonitorNSZManagerSockets(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer listener.Close()
-			if err := scan(t.Context(), stage, 0, 12, true); (err == nil) != tc.allow {
+			if err := scan(t.Context(), stage, 0, 12, true, true); (err == nil) != tc.allow {
 				t.Fatalf("live NSZ scan: %v", err)
 			}
 			if err := Scan(t.Context(), stage, 0, 12); err == nil {
@@ -45,7 +45,7 @@ func TestMonitorNSZManagerSockets(t *testing.T) {
 			if err := RunMonitoredNSZ(t.Context(), stage, 0, func(context.Context) error { return nil }); err == nil {
 				t.Fatal("final scan accepted a socket")
 			}
-			if tc.allow && scan(t.Context(), stage, 0, 2, true) == nil {
+			if tc.allow && scan(t.Context(), stage, 0, 2, true, true) == nil {
 				t.Fatal("listener bypassed the entry limit")
 			}
 			if err := listener.Close(); err != nil {
@@ -68,7 +68,7 @@ func TestNSZListenerNameDoesNotExemptOtherFileTypes(t *testing.T) {
 	if err := os.WriteFile(path, []byte("payload"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := scan(t.Context(), stage, 1, 20, true); err == nil {
+	if err := scan(t.Context(), stage, 1, 20, true, true); err == nil {
 		t.Fatal("regular file bypassed the byte limit")
 	}
 	if err := os.Remove(path); err != nil {
@@ -77,7 +77,7 @@ func TestNSZListenerNameDoesNotExemptOtherFileTypes(t *testing.T) {
 	if err := os.Symlink("elsewhere", path); err != nil {
 		t.Fatal(err)
 	}
-	if err := scan(t.Context(), stage, 1, 20, true); err == nil {
+	if err := scan(t.Context(), stage, 1, 20, true, true); err == nil {
 		t.Fatal("live NSZ scan accepted a symlink")
 	}
 }

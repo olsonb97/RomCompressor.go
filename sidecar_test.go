@@ -115,6 +115,38 @@ func TestDiscSidecarPreservesEverySuffixCase(t *testing.T) {
 	}
 }
 
+func TestDiscSidecarAppearsDuringConversion(t *testing.T) {
+	for _, stem := range []string{"source", "output"} {
+		t.Run(stem, func(t *testing.T) {
+			dir := t.TempDir()
+			source, output := filepath.Join(dir, "source.bin"), filepath.Join(dir, "output.ecm")
+			lateSBI := filepath.Join(dir, stem+".sBi")
+			original, companion := []byte("disc image"), []byte("SBI\x00new companion")
+			if err := os.WriteFile(source, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Convert(t.Context(), source, output, Options{Format: ECM, Progress: func(p Progress) {
+				if p.Phase == "publishing" {
+					if err := os.WriteFile(lateSBI, companion, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}})
+			if err == nil || stem == "output" && !errors.Is(err, os.ErrExist) {
+				t.Fatalf("unexpected conversion result: %v", err)
+			}
+			if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected output: %v", err)
+			}
+			for path, want := range map[string][]byte{source: original, lateSBI: companion} {
+				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("file changed: %s, %v", path, err)
+				}
+			}
+		})
+	}
+}
+
 func TestDiscSidecarEverySuffixCasePreventsDestinationCollision(t *testing.T) {
 	for _, suffix := range []string{".sbi", ".sbI", ".sBi", ".sBI", ".Sbi", ".SbI", ".SBi", ".SBI"} {
 		t.Run(suffix, func(t *testing.T) {

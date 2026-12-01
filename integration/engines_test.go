@@ -148,13 +148,23 @@ func TestNSZRoundTripIntegration(t *testing.T) {
 			}
 			ctx := t.Context()
 			dir := t.TempDir()
+			// Exercise the stock Windows bundle's DLL loading and Unix worker
+			// sockets with the nested destinations used by library managers.
+			for len(dir) < 200 {
+				dir = filepath.Join(dir, "Library with long directory names")
+			}
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
 			compressed := filepath.Join(dir, "game."+string(tc.format))
 			restored := filepath.Join(dir, "restored"+tc.ext)
 			opts := romcompressor.Options{Format: tc.format, Tools: map[string]string{"nsz": tool}, Keys: keys}
 			if _, err := romcompressor.Convert(ctx, source, compressed, opts); err != nil {
 				t.Fatal(err)
 			}
-			if err := romcompressor.Verify(ctx, compressed, opts); err != nil {
+			verifyOpts := opts
+			verifyOpts.TempDir = dir
+			if err := romcompressor.Verify(ctx, compressed, verifyOpts); err != nil {
 				t.Fatal(err)
 			}
 			opts.Format = romcompressor.Raw

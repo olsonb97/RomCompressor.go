@@ -121,7 +121,6 @@ func validateNTRSections(header []byte, headerEnd, ntrEnd int64) error {
 		{"ARM9", 0x20, 0x2c, 4, true},
 		{"ARM7", 0x30, 0x3c, 4, true},
 		{"file name table", 0x40, 0x44, 1, false},
-		{"file allocation table", 0x48, 0x4c, 8, false},
 		{"ARM9 overlays", 0x50, 0x54, ndsOverlaySize, false},
 		{"ARM7 overlays", 0x58, 0x5c, ndsOverlaySize, false},
 		{"debug ROM", 0x160, 0x164, 1, false},
@@ -130,6 +129,12 @@ func validateNTRSections(header []byte, headerEnd, ntrEnd int64) error {
 		if err := section.validate(header, headerEnd, ntrEnd); err != nil {
 			return err
 		}
+	}
+	// ndstool and ndspy record the FAT's position even when the cartridge
+	// contains no NitroFS files. An empty table may start at the used end.
+	fatAt, fatSize := ndsWord(header, 0x48), ndsWord(header, 0x4c)
+	if (fatAt != 0 || fatSize != 0) && (fatSize%8 != 0 || !ndsSpanFits(fatAt, fatSize, headerEnd, ntrEnd)) {
+		return errors.New("invalid DS file allocation table extent")
 	}
 	arm9, arm7 := ndsWord(header, 0x20), ndsWord(header, 0x30)
 	if arm9 < 0x4000 || arm9%0x1000 != 0 || arm7 < ndsSecureAreaEnd {

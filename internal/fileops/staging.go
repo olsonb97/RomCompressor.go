@@ -63,6 +63,22 @@ func CheckDirectory(path string, expected os.FileInfo) error {
 // Check verifies that the staging directory has not been replaced.
 func (stage Stage) Check() error { return CheckDirectory(stage.path, stage.info) }
 
+// CheckAlias verifies that a path follows links to this specific stage and that
+// the originally selected path still names the directory created by NewStage.
+func (stage Stage) CheckAlias(path string) error {
+	if err := stage.Check(); err != nil {
+		return err
+	}
+	current, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !current.IsDir() || !os.SameFile(stage.info, current) {
+		return errors.New("temporary path no longer refers to the selected staging directory")
+	}
+	return nil
+}
+
 // Cleanup removes the stage only while its recorded directory identity matches.
 func (stage Stage) Cleanup() {
 	if stage.Check() == nil {

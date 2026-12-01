@@ -56,6 +56,7 @@ func Inspect(ctx context.Context, path string) (FileInfo, error) {
 		{[]byte("ECM\x00"), ECM}, {[]byte("WBFS"), WBFS}, {[]byte("CCIM"), CCI},
 		{[]byte{'R', 'V', 'Z', 1}, RVZ}, {[]byte{'W', 'I', 'A', 1}, WIA},
 		{[]byte{1, 0xc0, 0x0b, 0xb1}, GCZ}, {[]byte{0x1f, 0x8b}, GZIP},
+		{[]byte("PK\x03\x04"), ZIP}, {[]byte("PK\x05\x06"), ZIP}, {[]byte("PK\x06\x06"), ZIP},
 		{[]byte{'7', 'z', 0xbc, 0xaf, 0x27, 0x1c}, SevenZip},
 		{[]byte{'W', 'U', 'X', '0', 0x2e, 0xd0, 0x99, 0x10}, WUX},
 	} {
@@ -63,9 +64,6 @@ func Inspect(ctx context.Context, path string) (FileInfo, error) {
 			format = signature.format
 			break
 		}
-	}
-	if bytes.HasPrefix(b, []byte("PK\x03\x04")) || bytes.HasPrefix(b, []byte("PK\x05\x06")) {
-		format = ZIP
 	}
 	// Nintendo Compact ISO shares the PSP CISO magic, but its second word is
 	// a large block size. In PSP CSO this word describes the small header.

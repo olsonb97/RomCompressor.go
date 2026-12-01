@@ -3,6 +3,7 @@ package romcompressor
 import (
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -14,6 +15,44 @@ import (
 
 	"github.com/olsonb97/romcompressor.go/internal/testfixture"
 )
+
+func TestPlanRequiresValidFirstGZIPHeader(t *testing.T) {
+	var good bytes.Buffer
+	writer := gzip.NewWriter(&good)
+	writer.Name = "sample-with-a-long-name.bin"
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reserved := bytes.Clone(good.Bytes())
+	reserved[3] |= 0x80
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want bool
+	}{
+		{"empty payload with filename", good.Bytes(), true},
+		{"minimum empty member", []byte{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0}, true},
+		{"signature only", good.Bytes()[:2], false},
+		{"truncated filename", good.Bytes()[:25], false},
+		{"reserved flag", reserved, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			source := filepath.Join(dir, "sample.gz")
+			if err := os.WriteFile(source, tc.data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			plan, err := PlanConversions(t.Context(), source, Options{})
+			if err != nil || planHas(plan, Raw, "") != tc.want || !planHas(plan, ZIP, "") {
+				t.Fatalf("restoration offered=%v, want %v, error=%v", planHas(plan, Raw, ""), tc.want, err)
+			}
+			_, err = Convert(t.Context(), source, filepath.Join(dir, "restored"), Options{Format: Raw})
+			if (err == nil) != tc.want {
+				t.Fatalf("restoration: %v", err)
+			}
+		})
+	}
+}
 
 func TestPlanConversionsUsesInputRulesWithoutWriting(t *testing.T) {
 	root := t.TempDir()
@@ -216,6 +255,23 @@ func TestExternalCompressionPreflightHonorsExpandedLimit(t *testing.T) {
 	}
 }
 
+// NSZ reserves 0x8000 bytes before the first partition. Its compact root
+// header consists of a 16-byte prefix, one 64-byte entry and "secure\x00".
+func switchGamecardForPlanning() []byte {
+	image := make([]byte, 0xf000+0x8000+16)
+	copy(image[0x100:], "HEAD")
+	binary.LittleEndian.PutUint64(image[0x130:], 0xf000)
+	root := image[0xf000:]
+	copy(root, "HFS0")
+	binary.LittleEndian.PutUint32(root[4:], 1)
+	binary.LittleEndian.PutUint32(root[8:], 7)
+	binary.LittleEndian.PutUint64(root[16:], 0x8000-(16+64+7))
+	binary.LittleEndian.PutUint64(root[24:], 16)
+	copy(root[80:], "secure\x00")
+	copy(root[0x8000:], "HFS0")
+	return image
+}
+
 func TestSwitchGamecardHeaderPreservation(t *testing.T) {
 	for _, ext := range []string{".xci", ".xcz"} {
 		t.Run(ext, func(t *testing.T) {
@@ -225,10 +281,7 @@ func TestSwitchGamecardHeaderPreservation(t *testing.T) {
 			if ext == ".xcz" {
 				target, dest = Raw, filepath.Join(dir, "out.xci")
 			}
-			header := make([]byte, 0xf004)
-			copy(header[0x100:], "HEAD")
-			binary.LittleEndian.PutUint64(header[0x130:], 0xf000)
-			copy(header[0xf000:], "HFS0")
+			header := switchGamecardForPlanning()
 			for _, at := range []int{0x1ff, 0x200, 0x7000, 0xefff} {
 				header[at] = 1
 				if err := os.WriteFile(src, header, 0600); err != nil {
@@ -248,6 +301,131 @@ func TestSwitchGamecardHeaderPreservation(t *testing.T) {
 					}
 				}
 				header[at] = 0
+			}
+		})
+	}
+}
+
+func TestPlanRejectsXCIWithRootMetadataNSZDrops(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "game.xci")
+	output := filepath.Join(dir, "game.xcz")
+	for _, tc := range []struct {
+		name string
+		at   int
+	}{
+		{"hash size", 16 + 20},
+		{"digest", 16 + 32},
+		{"partition position", 16},
+		{"reserved header", 12},
+		{"padding", 0x7fff},
+		{"oversized entry table", 7},
+		{"oversized name table", 11},
+		{"partition extends past EOF", 24},
+		{"oversized partition", 31},
+		{"partition name out of bounds", 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			image := switchGamecardForPlanning()
+			image[0xf000+tc.at] ^= 0xff
+			if err := os.WriteFile(source, image, 0600); err != nil {
+				t.Fatal(err)
+			}
+			plan, err := PlanConversions(t.Context(), source, Options{})
+			if err != nil || planHas(plan, XCZ, "") || !planHas(plan, ZIP, "") {
+				t.Fatalf("unexpected conversion choices: %+v, %v", plan, err)
+			}
+			if _, err := Convert(t.Context(), source, output, Options{Format: XCZ}); err == nil || !strings.Contains(err.Error(), "XCI root partition") {
+				t.Fatalf("expected a layout error before looking up keys or starting NSZ, got %v", err)
+			}
+			if _, err := os.Stat(output); !os.IsNotExist(err) {
+				t.Fatalf("unexpected output: %v", err)
+			}
+		})
+	}
+}
+
+func TestSwitchPackageDirectoryBounds(t *testing.T) {
+	valid := testfixture.SwitchPackage()
+	for _, tc := range []struct {
+		name string
+		at   int
+	}{
+		{"truncated header", -1},
+		{"oversized count", 7},
+		{"oversized name table", 11},
+		{"offset outside package", 16},
+		{"oversized member", 31},
+		{"invalid name offset", 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := bytes.Clone(valid)
+			if tc.at < 0 {
+				data = data[:4]
+			} else {
+				data[tc.at] ^= 0xff
+			}
+			dir := t.TempDir()
+			for _, route := range []struct {
+				name   string
+				target Format
+				output string
+			}{{"game.nsp", NSZ, "converted.nsz"}, {"game.nsz", Raw, "restored.nsp"}} {
+				source := filepath.Join(dir, route.name)
+				if err := os.WriteFile(source, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				plan, err := PlanConversions(t.Context(), source, Options{})
+				if err != nil || planHas(plan, route.target, "") || !planHas(plan, ZIP, "") {
+					t.Fatalf("%s conversion choices: %+v, %v", route.name, plan, err)
+				}
+				output := filepath.Join(dir, route.output)
+				if _, err := Convert(t.Context(), source, output, Options{Format: route.target}); err == nil || !strings.Contains(err.Error(), "PFS0") {
+					t.Fatalf("%s expected PFS0 refusal: %v", route.name, err)
+				}
+				if _, err := os.Stat(output); !os.IsNotExist(err) {
+					t.Fatalf("unexpected output: %v", err)
+				}
+				if route.target == Raw {
+					if err := Verify(t.Context(), source, Options{}); err == nil || !strings.Contains(err.Error(), "PFS0") {
+						t.Fatalf("standalone verification accepted invalid directory: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestXCZDirectoryAndFinalPartitionAlignment(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "game.xcz")
+	image := switchGamecardForPlanning()
+	// NSZ 5 declares a sector-aligned final partition even when the last
+	// padding bytes were never written. The physical payload here is 16 bytes.
+	binary.LittleEndian.PutUint64(image[0xf000+24:], 512)
+	for _, tc := range []struct {
+		name     string
+		data     []byte
+		eligible bool
+	}{
+		{"stock alignment", image, true},
+		{"truncated root header", image[:0xf004], false},
+		{"truncated directory", image[:0xf010], false},
+		{"missing partition data", image[:0xf000+0x7000], false},
+		{"missing final partition header", image[:0xf000+0x8000], false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(source, tc.data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			plan, err := PlanConversions(t.Context(), source, Options{})
+			if err != nil || planHas(plan, Raw, "") != tc.eligible || !planHas(plan, ZIP, "") {
+				t.Fatalf("unexpected XCZ conversion choices: %+v, %v", plan, err)
+			}
+			if !tc.eligible {
+				if err := Verify(t.Context(), source, Options{}); err == nil || !strings.Contains(err.Error(), "HFS0") {
+					t.Fatalf("expected HFS0 rejection before launching NSZ: %v", err)
+				}
 			}
 		})
 	}
@@ -504,7 +682,7 @@ func TestPlanConversionsDependenciesAndBoundedRequirements(t *testing.T) {
 		keys    bool
 		listing bool
 	}{
-		{"game.nsp", []byte("PFS0"), NSZ, true, false},
+		{"game.nsp", testfixture.SwitchPackage(), NSZ, true, false},
 		{"game.3dsx", []byte("3DSX"), Z3DSX, false, false},
 		{"game.7z", []byte{'7', 'z', 0xbc, 0xaf, 0x27, 0x1c}, Raw, false, true},
 	} {

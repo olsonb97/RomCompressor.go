@@ -240,7 +240,8 @@ romcompressor batch jobs.json --json
 `"format":"raw"` restores an uncompressed copy. Source, output, and per-job key
 paths are relative to the manifest. Jobs run sequentially with independent results;
 a failed job keeps earlier successful outputs. Cancellation stops new jobs.
-Manifests are limited to 8 MiB and 10,000 jobs. `--tool` and `--keys` can override
+Each manifest contains one top-level `jobs` array with 1 to 10,000 jobs and is
+limited to 8 MiB. `--tool` and `--keys` can override
 engine and Switch key settings for the batch.
 
 ## Building from source

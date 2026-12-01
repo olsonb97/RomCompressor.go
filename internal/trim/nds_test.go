@@ -377,6 +377,38 @@ func TestNDSCRC16Vector(t *testing.T) {
 	}
 }
 
+func TestNDSEmptyFileAllocationTable(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		offset     uint32
+		referenced bool
+		wantError  bool
+	}{
+		{"absent", 0, false, false},
+		{"before banner", 0x9400, false, false},
+		{"end of used data", testNTREnd, false, false},
+		{"in header", 0x100, false, true},
+		{"inside discarded padding", testNTREnd + 0x200, false, true},
+		{"file still named", testNTREnd, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := testfixture.NDS(false)
+			putNDSWord(data, 0x48, tc.offset)
+			putNDSWord(data, 0x4c, 0)
+			clear(data[0x50:0x58]) // no ARM9 overlays
+			if !tc.referenced {
+				data[0x9008] = 0 // empty root directory
+				putNDSWord(data, 0x44, 9)
+			}
+			fixNDSCRC(data)
+			end, err := NDSBoundary(t.Context(), bytes.NewReader(data), int64(len(data)))
+			if (err != nil) != tc.wantError || (err == nil && end != testNTREnd) {
+				t.Fatalf("NDSBoundary = %#x, %v", end, err)
+			}
+		})
+	}
+}
+
 func putNDSWord(data []byte, at int, value uint32) {
 	binary.LittleEndian.PutUint32(data[at:], value)
 }

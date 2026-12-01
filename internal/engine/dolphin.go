@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -35,11 +34,13 @@ func convertDolphin(ctx context.Context, source, output string, input string, op
 	if err != nil {
 		return err
 	}
-	userDir, err := os.MkdirTemp(filepath.Dir(output), "dolphin-user-")
+	stageDir := filepath.Dir(output)
+	profile, err := fileops.NewStage(stageDir, "dolphin-user-")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(userDir)
+	defer profile.Cleanup()
+	userDir := fileops.NativePath(profile.Path())
 	before, err := dolphinDiscHash(ctx, tool, source, userDir, input, opts.MaxOutput)
 	if err != nil {
 		return err
@@ -48,7 +49,7 @@ func convertDolphin(ctx context.Context, source, output string, input string, op
 	if opts.Format == kind.Raw {
 		target = "iso"
 	}
-	args := []string{"convert", "-u", userDir, "-i", source, "-o", output, "-f", target}
+	args := []string{"convert", "-u", userDir, "-i", fileops.NativePath(source), "-o", fileops.NativePath(output), "-f", target}
 	switch opts.Format {
 	case kind.RVZ:
 		args = append(args, "-b", "131072", "-c", "zstd", "-l", "5")
@@ -58,7 +59,7 @@ func convertDolphin(ctx context.Context, source, output string, input string, op
 	case kind.GCZ:
 		args = append(args, "-b", "16384")
 	}
-	if _, err = process.Run(ctx, tool, args...); err != nil {
+	if _, err = process.RunEnv(ctx, temporaryEnvironment(userDir), tool, args...); err != nil {
 		return err
 	}
 	format, size, err := opts.Inspect(ctx, output)
@@ -83,7 +84,9 @@ func convertDolphin(ctx context.Context, source, output string, input string, op
 	if before != after {
 		return fmt.Errorf("Dolphin verification failed: decompressed disc hashes differ")
 	}
-	return nil
+	// Include the profile in the final budget, then remove it so the caller
+	// receives only the files eligible for publication.
+	return fileops.Scan(ctx, stageDir, opts.MaxOutput, 10000)
 }
 
 func checkDolphinISO(path string) error {
@@ -132,7 +135,7 @@ func dolphinDiscHash(ctx context.Context, tool, path, userDir string, format str
 		if _, err := DolphinDiscSize(path, format, limit); err != nil {
 			return [sha1.Size]byte{}, err
 		}
-		return dolphinHash(ctx, tool, path, userDir)
+		return dolphinHash(ctx, tool, path, userDir, format)
 	}
 	var result [sha1.Size]byte
 	digest := sha1.New()
@@ -144,13 +147,14 @@ func dolphinDiscHash(ctx context.Context, tool, path, userDir string, format str
 }
 
 // Dolphin's hash-only CLI prints a single digest to stdout on success.
-func dolphinHash(ctx context.Context, tool, path, userDir string) ([sha1.Size]byte, error) {
-	return dolphinHashWithEnvironment(ctx, tool, path, userDir, nil)
-}
-
-func dolphinHashWithEnvironment(ctx context.Context, tool, path, userDir string, env []string) ([sha1.Size]byte, error) {
+func dolphinHash(ctx context.Context, tool, path, userDir, format string) ([sha1.Size]byte, error) {
+	if format == kind.GCZ {
+		if err := verifyGCZBlocks(ctx, path); err != nil {
+			return [sha1.Size]byte{}, err
+		}
+	}
 	var stdout process.Log
-	if _, err := process.Execute(ctx, &stdout, env, "", tool, "verify", "-u", userDir, "-i", path, "-a", "sha1"); err != nil {
+	if _, err := process.Execute(ctx, &stdout, temporaryEnvironment(userDir), "", tool, "verify", "-u", userDir, "-i", fileops.NativePath(path), "-a", "sha1"); err != nil {
 		return [sha1.Size]byte{}, err
 	}
 	return parseDolphinHash(stdout.String())

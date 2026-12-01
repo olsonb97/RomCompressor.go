@@ -82,6 +82,61 @@ func TestPlaylistOutputNameCannotBecomeComment(t *testing.T) {
 	}
 }
 
+func TestPlaylistDisambiguatesMaximumLengthDiscNames(t *testing.T) {
+	source, payloads := playlistFixture(t)
+	dir := filepath.Dir(source)
+	stem := strings.Repeat("a", 251)
+	var entries []string
+	for _, sub := range []string{"first", "second"} {
+		name := sub + "/" + stem + ".iso"
+		if err := os.Rename(filepath.Join(dir, sub, "disc.iso"), filepath.Join(dir, filepath.FromSlash(name))); err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, name)
+	}
+	if err := os.WriteFile(source, []byte(strings.Join(entries, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []Format{CSO, Raw} {
+		out := filepath.Join(dir, string(format)+".m3u")
+		if _, err := ConvertPlaylist(t.Context(), source, out, Options{Format: format}); err != nil {
+			t.Fatalf("%s: %v", format, err)
+		}
+		discs, _, err := readPlaylist(t.Context(), out)
+		if err != nil || len(discs) != 2 {
+			t.Fatalf("read %s playlist: %v, %d discs", format, err, len(discs))
+		}
+		for i, disc := range discs {
+			file := disc.path
+			if format == CSO {
+				file = filepath.Join(dir, []string{"one.iso", "two.iso"}[i])
+				if _, err := Convert(t.Context(), disc.path, file, Options{Format: Raw}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, payloads[i]) {
+				t.Fatalf("%s disc %d payload mismatch: %v", format, i+1, err)
+			}
+		}
+	}
+}
+
+func TestPlaylistDuplicateSuffixPreservesUnicode(t *testing.T) {
+	// The last character fits the original name but has to come off as
+	// a whole character when the duplicate suffix is added.
+	head := strings.Repeat("a", 247)
+	if runtime.GOOS == "windows" {
+		head += "aa"
+	}
+	name := head + "🎮"
+	if got := playlistOutputStem(name, ".iso", 1); got != name {
+		t.Fatalf("original stem changed to %q", got)
+	}
+	if got := playlistOutputStem(name, ".iso", 2); got != head+"-2" {
+		t.Fatalf("duplicate stem = %q", got)
+	}
+}
+
 func TestPlaylistUsesActualCompanionName(t *testing.T) {
 	for _, suffix := range []string{".", " "} {
 		t.Run(suffix, func(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	romcompressor "github.com/olsonb97/romcompressor.go"
+	kind "github.com/olsonb97/romcompressor.go/internal/format"
 )
 
 var version = "dev"
@@ -289,6 +290,12 @@ func defaultOutput(ctx context.Context, source string, opts romcompressor.Option
 		if playlist {
 			return strings.TrimSuffix(source, filepath.Ext(source)) + "-" + string(opts.Format) + ".m3u", nil
 		}
+		if opts.Format == romcompressor.ECM && kind.DiscImageExtension(source) != "" {
+			stem := strings.TrimSuffix(source, filepath.Ext(source))
+			if kind.ECMImageName(stem) != source {
+				return source + ".ecm", nil
+			}
+		}
 		extension := string(opts.Format)
 		if opts.Format == romcompressor.GZIP {
 			extension = "gz"
@@ -359,11 +366,7 @@ func decompressedOutput(ctx context.Context, source string, opts romcompressor.O
 	case romcompressor.PBP:
 		return base + ".cue", nil
 	case romcompressor.ECM:
-		switch strings.ToLower(filepath.Ext(base)) {
-		case ".bin", ".img", ".iso", ".cdi", ".nrg":
-			return base, nil
-		}
-		return base + ".bin", nil
+		return kind.ECMImageName(base), nil
 	case romcompressor.NSZ:
 		return base + ".nsp", nil
 	case romcompressor.XCZ:
@@ -537,28 +540,37 @@ func readManifest(ctx context.Context, path string) ([]romcompressor.Job, error)
 	if len(data) > maxManifest {
 		return nil, errors.New("batch manifest exceeds 8 MiB")
 	}
-	var manifest struct {
-		Jobs []romcompressor.Job `json:"jobs"`
-	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&manifest); err != nil {
-		return nil, fmt.Errorf("read batch manifest: %w", err)
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
 		return nil, errors.New("batch manifest must contain one JSON object")
 	}
-	if len(manifest.Jobs) == 0 || len(manifest.Jobs) > 10000 {
+	key, err := decoder.Token()
+	name, ok := key.(string)
+	if err != nil || !ok || !strings.EqualFold(name, "jobs") {
+		return nil, errors.New("batch manifest must contain a jobs array")
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('[') || !decoder.More() {
 		return nil, errors.New("batch manifest must contain 1–10000 jobs")
 	}
 	directory, err := filepath.Abs(filepath.Dir(path))
 	if err != nil {
 		return nil, err
 	}
-	for i := range manifest.Jobs {
-		job := &manifest.Jobs[i]
+	var jobs []romcompressor.Job
+	for decoder.More() {
+		if len(jobs) == 10000 {
+			return nil, errors.New("batch manifest must contain 1–10000 jobs")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var job romcompressor.Job
+		if err := decoder.Decode(&job); err != nil {
+			return nil, fmt.Errorf("read batch manifest: %w", err)
+		}
 		if job.Source == "" || job.Output == "" || job.Format == "" {
-			return nil, fmt.Errorf("job %d requires source, output, and format", i+1)
+			return nil, fmt.Errorf("job %d requires source, output, and format", len(jobs)+1)
 		}
 		if !filepath.IsAbs(job.Source) {
 			job.Source = filepath.Join(directory, job.Source)
@@ -569,6 +581,16 @@ func readManifest(ctx context.Context, path string) ([]romcompressor.Job, error)
 		if job.Keys != "" && !filepath.IsAbs(job.Keys) {
 			job.Keys = filepath.Join(directory, job.Keys)
 		}
+		jobs = append(jobs, job)
 	}
-	return manifest.Jobs, nil
+	if token, err := decoder.Token(); err != nil || token != json.Delim(']') {
+		return nil, errors.New("invalid end of batch jobs array")
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
+		return nil, errors.New("batch manifest must contain exactly one jobs array and no other fields")
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, errors.New("batch manifest must contain one JSON object")
+	}
+	return jobs, nil
 }

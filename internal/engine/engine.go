@@ -75,10 +75,13 @@ func Verify(ctx context.Context, path string, format string, opts Config) error 
 			return err
 		}
 		return withVerificationStage(ctx, opts, "dolphin", opts.MaxOutput, func(ctx context.Context, stage fileops.Stage) error {
-			_, err := dolphinHashWithEnvironment(ctx, tool, path, stage.Path(), temporaryEnvironment(stage.Path()))
+			_, err := dolphinHash(ctx, tool, path, fileops.NativePath(stage.Path()), format)
 			return err
 		})
 	case format == kind.NSZ || format == kind.XCZ:
+		if err := checkSwitchDirectoryFile(ctx, path, format, 0); err != nil {
+			return err
+		}
 		tool, keys, err := resolveSwitch(opts)
 		if err != nil {
 			return err

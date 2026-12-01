@@ -1,9 +1,12 @@
 package engine
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,9 +18,76 @@ import (
 	"github.com/olsonb97/romcompressor.go/internal/process"
 )
 
+func checkSwitchDirectoryFile(ctx context.Context, path, format string, sourceLimit int64) error {
+	file, info, err := fileops.OpenRegular(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if sourceLimit > 0 && info.Size() > sourceLimit {
+		return fmt.Errorf("Switch source exceeds the expanded size limit")
+	}
+	return readSwitchDirectory(ctx, file, info.Size(), format)
+}
+
+// NSP/NSZ packages use PFS0, while XCZ contains an HFS0 root at 0xf000.
+// Member extents describe stored bytes, even for compressed content.
+func readSwitchDirectory(ctx context.Context, file io.ReaderAt, fileSize int64, format string) error {
+	magic, entrySize, start := "PFS0", 24, int64(0)
+	if format == kind.XCZ {
+		magic, entrySize, start = "HFS0", 64, 0xf000
+	}
+	if fileSize < start+16 {
+		return fmt.Errorf("read Switch %s header: %w", magic, io.ErrUnexpectedEOF)
+	}
+	reader := bufio.NewReader(io.NewSectionReader(file, start, fileSize-start))
+	var header [16]byte
+	if _, err := io.ReadFull(reader, header[:]); err != nil {
+		return fmt.Errorf("read Switch %s header: %w", magic, err)
+	}
+	if string(header[:4]) != magic {
+		return fmt.Errorf("Switch input lacks its %s signature", magic)
+	}
+	count := binary.LittleEndian.Uint32(header[4:])
+	names := binary.LittleEndian.Uint32(header[8:])
+	headerEnd := 16 + uint64(count)*uint64(entrySize) + uint64(names)
+	if count == 0 || names == 0 || headerEnd > uint64(fileSize-start) {
+		return fmt.Errorf("invalid Switch %s directory size", magic)
+	}
+	// NSZ allocates the name table and an object for every member.
+	if count > 100000 || headerEnd > 64<<20 {
+		return fmt.Errorf("Switch %s directory exceeds metadata limits", magic)
+	}
+	available := uint64(fileSize-start) - headerEnd
+	var entry [64]byte
+	for i := range count {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(reader, entry[:entrySize]); err != nil {
+			return fmt.Errorf("read Switch %s entry: %w", magic, err)
+		}
+		offset := binary.LittleEndian.Uint64(entry[:])
+		size := binary.LittleEndian.Uint64(entry[8:])
+		if format == kind.XCZ && (size < 16 || available < 16 || offset > available-16) {
+			return fmt.Errorf("Switch HFS0 partition lacks a complete header")
+		}
+		end := available
+		// NSZ 5's XCZ writer includes up to one unwritten alignment sector
+		// in the last partition's declared size, even for aligned content.
+		if format == kind.XCZ && i == count-1 && size%0x200 == 0 {
+			end += 0x200
+		}
+		if offset > available || size > end-offset || binary.LittleEndian.Uint32(entry[16:]) >= names {
+			return fmt.Errorf("Switch %s member extent or name offset is out of bounds", magic)
+		}
+	}
+	return nil
+}
+
 // NSZ 5 copies the first 512 bytes and starts a new HFS0 at 0xf000 in both
 // directions. Any data in between, including a certificate, would disappear.
-func checkSwitchCardHeader(path string, compress bool, limit int64) error {
+func checkSwitchCardHeader(ctx context.Context, path string, compress bool, limit int64) error {
 	file, info, err := fileops.OpenRegular(path)
 	if err != nil {
 		return err
@@ -37,6 +107,43 @@ func checkSwitchCardHeader(path string, compress bool, limit int64) error {
 		if b != 0 {
 			return fmt.Errorf("NSZ cannot preserve nonzero gamecard header or certificate bytes between offsets 0x200 and 0xf000")
 		}
+	}
+	if compress {
+		return checkSwitchRootLayout(file, info.Size())
+	}
+	return readSwitchDirectory(ctx, file, info.Size(), kind.XCZ)
+}
+
+// NSZ 5's Hfs0Stream rebuilds the root table with zeroed hash fields and
+// places its first partition at 0x8000 from the root. Check only raw inputs:
+// an existing XCZ need not reproduce its compressed layout when restored.
+func checkSwitchRootLayout(src io.ReaderAt, size int64) error {
+	var root [0x8000]byte
+	if _, err := src.ReadAt(root[:], 0xf000); err != nil {
+		return fmt.Errorf("NSZ cannot reproduce this XCI root layout: %w", err)
+	}
+	count := uint64(binary.LittleEndian.Uint32(root[4:8]))
+	names := uint64(binary.LittleEndian.Uint32(root[8:12]))
+	tableEnd := 16 + 64*count
+	headerEnd := tableEnd + names
+	if count == 0 || names == 0 || headerEnd > uint64(len(root)) {
+		return fmt.Errorf("NSZ cannot reproduce this XCI root partition table")
+	}
+	available := uint64(size-0xf000) - headerEnd
+	for at := uint64(16); at < tableEnd; at += 64 {
+		offset := binary.LittleEndian.Uint64(root[at:])
+		length := binary.LittleEndian.Uint64(root[at+8:])
+		if offset > available || length > available-offset || uint64(binary.LittleEndian.Uint32(root[at+16:])) >= names {
+			return fmt.Errorf("XCI root partition extent or name offset is out of bounds")
+		}
+		if len(bytes.Trim(root[at+20:at+64], "\x00")) != 0 {
+			return fmt.Errorf("NSZ cannot preserve XCI root partition hash metadata; use a lossless archive such as ZIP")
+		}
+	}
+	firstOffset := binary.LittleEndian.Uint64(root[16:24])
+	if firstOffset != uint64(len(root))-headerEnd || binary.LittleEndian.Uint32(root[12:16]) != 0 ||
+		len(bytes.Trim(root[headerEnd:], "\x00")) != 0 {
+		return fmt.Errorf("NSZ cannot preserve XCI root partition placement or padding; use a lossless archive such as ZIP")
 	}
 	return nil
 }
@@ -69,14 +176,14 @@ func convertSwitch(ctx context.Context, source, output string, input string, opt
 	if input == kind.XCZ {
 		targetExt = ".xci"
 	}
-	args := []string{"-D", "--output", engineDir, "--keys", keys, engineSource}
+	args := []string{"-D", "--output", engineDir, "--keys", keys}
 	if compress {
 		targetExt = "." + string(opts.Format)
-		args = []string{"-C", "--block", "--keep", "--verify", "--threads", "2", "--multi", "1", "--level", "5", "--output", engineDir, "--keys", keys, engineSource}
+		args = []string{"-C", "--block", "--keep", "--verify", "--threads", "2", "--multi", "1", "--level", "5", "--output", engineDir, "--keys", keys}
 	}
 	stem := strings.TrimSuffix(filepath.Base(engineSource), filepath.Ext(engineSource))
 	generated := filepath.Join(engineDir, stem+targetExt)
-	if err = runSwitchConversion(ctx, tool, engineStage, generated, args...); err != nil {
+	if err = runSwitchConversion(ctx, tool, engineStage, engineSource, generated, args...); err != nil {
 		return err
 	}
 	if filepath.Dir(engineSource) == engineDir {
@@ -91,13 +198,16 @@ func convertSwitch(ctx context.Context, source, output string, input string, opt
 		}
 		defer roundtrip.Cleanup()
 		restored := filepath.Join(roundtrip.Path(), stem+ext)
-		if err = runSwitchConversion(ctx, tool, engineStage, restored, "-D", "--output", roundtrip.Path(), "--keys", keys, generated); err != nil {
+		if err = runSwitchConversion(ctx, tool, engineStage, generated, restored, "-D", "--output", roundtrip.Path(), "--keys", keys); err != nil {
 			return err
 		}
 		if err = roundtrip.Check(); err != nil {
 			return err
 		}
 		if err = fileops.CompareFiles(ctx, source, restored); err != nil {
+			if opts.Format == kind.XCZ && errors.Is(err, fileops.ErrRestoredBytesDiffer) {
+				return fmt.Errorf("NSZ could not reproduce this XCI layout exactly (use ZIP to preserve the gamecard image): %w", err)
+			}
 			return err
 		}
 	} else {
@@ -181,9 +291,9 @@ func prepareSwitchInput(ctx context.Context, source, ext, stage string, limit in
 	return path, ctx.Err()
 }
 
-func runSwitchConversion(ctx context.Context, tool string, stage fileops.Stage, output string, args ...string) error {
+func runSwitchConversion(ctx context.Context, tool string, stage fileops.Stage, source, output string, flags ...string) error {
 	status := &switchStatus{output: filepath.Base(output)}
-	if err := runSwitch(ctx, tool, stage, status, args...); err != nil {
+	if err := runSwitch(ctx, tool, stage, status, source, flags...); err != nil {
 		return err
 	}
 	info, err := os.Lstat(output)
@@ -196,39 +306,29 @@ func runSwitchConversion(ctx context.Context, tool string, stage fileops.Stage, 
 func runSwitchVerify(ctx context.Context, tool string, stage fileops.Stage, keys, path string) error {
 	ext := strings.ToUpper(strings.TrimPrefix(filepath.Ext(path), "."))
 	status := &switchStatus{verifyMessage: fmt.Sprintf("[VERIFY %s] %s", ext, filepath.Base(path))}
-	return runSwitch(ctx, tool, stage, status, "--verify", "--keys", keys, path)
+	return runSwitch(ctx, tool, stage, status, path, "--verify", "--keys", keys)
 }
 
 // Switch tools may include key values in diagnostics. Only their structured
 // success status crosses this boundary; raw output is never returned to callers.
-func runSwitch(ctx context.Context, tool string, stage fileops.Stage, status *switchStatus, args ...string) error {
+func runSwitch(ctx context.Context, tool string, stage fileops.Stage, status *switchStatus, source string, flags ...string) error {
 	if err := stage.Check(); err != nil {
 		return err
 	}
-	tempDir := stage.Path()
-	// Python's multiprocessing.Manager appends pymp-*/listener-* and binds
-	// an AF_UNIX socket. Even ordinary destination paths can exceed the
-	// kernel's socket pathname limit once the round-trip stage is nested.
-	if filepath.Separator == '/' && len(tempDir) > 64 {
-		alias, err := fileops.NewStage("/tmp", "rc-nsz-")
-		if err != nil {
-			return fmt.Errorf("create short NSZ scratch path: %w", err)
-		}
-		defer alias.Cleanup()
-		tempDir = filepath.Join(alias.Path(), "t")
-		target, err := filepath.Abs(stage.Path())
-		if err != nil {
-			return err
-		}
-		if err := os.Symlink(target, tempDir); err != nil {
-			return fmt.Errorf("link short NSZ scratch path: %w", err)
-		}
+	tempDir, cleanup, err := switchTempDir(stage)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if err = stage.CheckAlias(tempDir); err != nil {
+		return err
 	}
 	// Keep NSZ's user-profile key fallbacks inside staging. NSZ can also try
 	// default files beside its executable after an explicit file fails to load.
 	env := []string{"HOME=" + stage.Path(), "USERPROFILE=" + stage.Path(), "XDG_CONFIG_HOME=" + stage.Path()}
 	env = append(env, temporaryEnvironment(tempDir)...)
-	_, err := process.Execute(ctx, status, env, "", tool, append([]string{"--machine-readable"}, args...)...)
+	args := append([]string{"--machine-readable"}, flags...)
+	_, err = process.Execute(ctx, status, env, "", tool, append(args, source)...)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -237,7 +337,12 @@ func runSwitch(ctx context.Context, tool string, stage fileops.Stage, status *sw
 		if filepath.Separator == '/' {
 			scratchHint = "; the scratch filesystem must support Unix sockets"
 		}
-		return fmt.Errorf("NSZ could not process this input; check the image layout, keys file and NSZ version (5.0 or newer)%s", scratchHint)
+		layoutHint := ""
+		// Stock machine-readable errors omit the underlying reader failure.
+		if strings.EqualFold(filepath.Ext(source), ".xci") && strings.EqualFold(filepath.Ext(status.output), ".xcz") {
+			layoutHint = ". NSZ 5 can fail when a ticket precedes content that requires it. Use ZIP to archive the original gamecard image"
+		}
+		return fmt.Errorf("NSZ could not process this input; check the image layout, keys file and NSZ version (5.0 or newer)%s%s", scratchHint, layoutHint)
 	}
 	if err = status.consume(); err != nil {
 		return err
@@ -245,7 +350,7 @@ func runSwitch(ctx context.Context, tool string, stage fileops.Stage, status *sw
 	if !status.confirmed || status.failed {
 		return fmt.Errorf("NSZ did not confirm successful completion; use NSZ 5.0 or newer")
 	}
-	return stage.Check()
+	return stage.CheckAlias(tempDir)
 }
 
 type switchStatus struct {

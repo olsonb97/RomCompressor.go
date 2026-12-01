@@ -55,6 +55,17 @@ func PreflightDecode(ctx context.Context, format string, src io.ReaderAt, size, 
 	}
 	src = contextReaderAt{ReaderAt: src, ctx: ctx}
 	switch format {
+	case "gzip":
+		// An empty member still needs a ten-byte header, a DEFLATE stream
+		// of at least two bytes, and an eight-byte trailer.
+		if size < 20 {
+			return -1, io.ErrUnexpectedEOF
+		}
+		stream, err := openGZIP(ctx, src, size)
+		if err != nil {
+			return -1, err
+		}
+		return -1, stream.member.Close()
 	case "cso", "zso":
 		geometry, err := readCSOGeometry(format, src, size, opts.MaxOutput)
 		return int64(geometry.total), err

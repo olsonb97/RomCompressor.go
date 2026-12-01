@@ -10,12 +10,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/olsonb97/romcompressor.go/internal/chd"
 	"github.com/olsonb97/romcompressor.go/internal/disc"
 	"github.com/olsonb97/romcompressor.go/internal/fileops"
+	kind "github.com/olsonb97/romcompressor.go/internal/format"
 )
 
 const (
@@ -88,7 +91,7 @@ func ConvertPlaylist(ctx context.Context, source, output string, opts Options) (
 	if err != nil {
 		return Result{}, err
 	}
-	inputs := map[string]os.FileInfo{source: before}
+	set := playlistSources{files: map[string]os.FileInfo{source: before}, sidecars: make(map[string]*discSidecar)}
 	stage, err := fileops.NewStage(filepath.Dir(output), ".romcompressor-playlist-*")
 	if err != nil {
 		return Result{}, err
@@ -114,7 +117,7 @@ func ConvertPlaylist(ctx context.Context, source, output string, opts Options) (
 		if err := checkInputs(selected); err != nil {
 			return Result{}, fmt.Errorf("disc %d: %w", index+1, err)
 		}
-		if err := rememberPlaylistInputs(inputs, selected); err != nil {
+		if err := rememberPlaylistInputs(set.files, selected); err != nil {
 			return Result{}, fmt.Errorf("disc %d: %w", index+1, err)
 		}
 		options := opts
@@ -153,9 +156,9 @@ func ConvertPlaylist(ctx context.Context, source, output string, opts Options) (
 		destination := filepath.Join(stage.Path(), name)
 		var result Result
 		if info.Format == opts.Format {
-			result, err = copyPlaylistDisc(ctx, disc, destination, options, inputs)
+			result, err = copyPlaylistDisc(ctx, disc, destination, options, &set)
 		} else {
-			result, err = convertFile(ctx, disc, destination, options, inputs)
+			result, err = convertFile(ctx, disc, destination, options, &set)
 		}
 		if err != nil {
 			return Result{}, fmt.Errorf("disc %d: %w", index+1, err)
@@ -186,7 +189,7 @@ func ConvertPlaylist(ctx context.Context, source, output string, opts Options) (
 	if err := fileops.WriteText(stagedPlaylist, contents); err != nil {
 		return Result{}, err
 	}
-	if err := checkInputs(inputs); err != nil {
+	if err := set.check(ctx); err != nil {
 		return Result{}, err
 	}
 	if err := publishPlaylist(ctx, stagedPlaylist, companion, output, stagedDiscs, digestBuffer); err != nil {
@@ -292,12 +295,39 @@ func validPlaylistComponent(name string) bool {
 
 func playlistDiscName(source string, format Format, used map[string]bool) string {
 	stem := strings.TrimSuffix(filepath.Base(source), filepath.Ext(source))
-	name := stem + "." + string(format)
-	for suffix := 2; used[strings.ToLower(name)]; suffix++ {
-		name = fmt.Sprintf("%s-%d.%s", stem, suffix, format)
+	extension := "." + string(format)
+	for sequence := 1; ; sequence++ {
+		name := playlistOutputStem(stem, extension, sequence) + extension
+		key := strings.ToLower(name)
+		if !used[key] {
+			used[key] = true
+			return name
+		}
 	}
-	used[strings.ToLower(name)] = true
-	return name
+}
+
+// Leave room in a single filename for the extension and duplicate suffix.
+// Windows counts UTF-16 code units, while Unix filesystems typically count bytes.
+func playlistOutputStem(stem, extension string, sequence int) string {
+	suffix := ""
+	if sequence > 1 {
+		suffix = "-" + strconv.Itoa(sequence)
+	}
+	remaining := 255 - len(extension) - len(suffix)
+	if len(stem) > remaining {
+		for i, r := range stem {
+			if runtime.GOOS == "windows" {
+				remaining -= utf16.RuneLen(r)
+			} else {
+				remaining -= utf8.RuneLen(r)
+			}
+			if remaining < 0 {
+				stem = stem[:i]
+				break
+			}
+		}
+	}
+	return stem + suffix
 }
 
 // Playlist restoration keeps each logical disc in the flat companion folder.
@@ -331,23 +361,17 @@ func playlistRestoreOptions(ctx context.Context, source string, info FileInfo, o
 	case PBP:
 		return opts, ".cue", 0, nil
 	case ECM:
-		extension := strings.ToLower(filepath.Ext(strings.TrimSuffix(source, filepath.Ext(source))))
-		switch extension {
-		case ".bin", ".img", ".iso", ".cdi", ".nrg":
-			return opts, extension, 0, nil
-		default:
-			return opts, ".bin", 0, nil
-		}
+		stem := strings.TrimSuffix(source, filepath.Ext(source))
+		return opts, filepath.Ext(kind.ECMImageName(stem)), 0, nil
 	case Raw:
-		extension := strings.ToLower(filepath.Ext(source))
-		switch extension {
-		case ".cue", ".gdi":
-			return Options{}, "", 0, fmt.Errorf("already-raw CUE/GDI playlist entries require their complete track sets and cannot be copied as one image")
-		case ".iso", ".gcm", ".xiso", ".bin", ".img", ".cdr", ".toast", ".cdi", ".nrg":
+		if extension := kind.DiscImageExtension(source); extension != "" {
 			return opts, extension, 0, nil
-		default:
-			return Options{}, "", 0, fmt.Errorf("raw playlist entry must be a supported disc image")
 		}
+		extension := strings.ToLower(filepath.Ext(source))
+		if extension == ".cue" || extension == ".gdi" {
+			return Options{}, "", 0, fmt.Errorf("already-raw CUE/GDI playlist entries require their complete track sets and cannot be copied as one image")
+		}
+		return Options{}, "", 0, fmt.Errorf("raw playlist entry must be a supported disc image")
 	default:
 		return Options{}, "", 0, fmt.Errorf("%s cannot be restored as a complete disc playlist entry", info.Format)
 	}
@@ -359,10 +383,7 @@ func playlistRestoredDiscName(source string, input Format, extension string, spl
 		stem = strings.TrimSuffix(stem, filepath.Ext(stem))
 	}
 	for suffix := 1; ; suffix++ {
-		selected := stem
-		if suffix > 1 {
-			selected = fmt.Sprintf("%s-%d", stem, suffix)
-		}
+		selected := playlistOutputStem(stem, extension, suffix)
 		if used[strings.ToLower(selected)] {
 			continue
 		}
@@ -385,7 +406,7 @@ func playlistRestoredDiscName(source string, input Format, extension string, spl
 	}
 }
 
-func copyPlaylistDisc(ctx context.Context, source, output string, opts Options, playlistInputs map[string]os.FileInfo) (Result, error) {
+func copyPlaylistDisc(ctx context.Context, source, output string, opts Options, set *playlistSources) (Result, error) {
 	before, err := fileops.SnapshotStat(source, os.Stat)
 	if err != nil {
 		return Result{}, err
@@ -423,7 +444,7 @@ func copyPlaylistDisc(ctx context.Context, source, output string, opts Options, 
 	if sidecar != nil {
 		inputs[sidecar.path] = sidecar.info
 	}
-	if err := rememberPlaylistInputs(playlistInputs, inputs); err != nil {
+	if err := set.rememberDisc(source, output, sidecar, inputs); err != nil {
 		return Result{}, err
 	}
 	if opts.Format == Raw {
@@ -471,6 +492,9 @@ func copyPlaylistDisc(ctx context.Context, source, output string, opts Options, 
 			return Result{}, err
 		}
 	}
+	if err := sidecar.recheck(source, output); err != nil {
+		return Result{}, err
+	}
 	if sidecar != nil {
 		if _, err := sidecar.stage(ctx, output, opts.MaxOutput-n); err != nil {
 			return Result{}, err
@@ -483,10 +507,44 @@ func copyPlaylistDisc(ctx context.Context, source, output string, opts Options, 
 	return Result{Output: output, Format: opts.Format, InputBytes: n, OutputBytes: n, Verified: true}, nil
 }
 
-func rememberPlaylistInputs(playlistInputs, discInputs map[string]os.FileInfo) error {
-	if playlistInputs == nil {
+type playlistSources struct {
+	files    map[string]os.FileInfo
+	sidecars map[string]*discSidecar
+}
+
+func (set *playlistSources) rememberDisc(source, output string, sbi *discSidecar, files map[string]os.FileInfo) error {
+	if set == nil {
 		return nil
 	}
+	if discSidecarSupported(source) && discSidecarSupported(output) {
+		if previous, seen := set.sidecars[source]; seen && !sameSBI(previous, sbi) {
+			return fmt.Errorf("SBI companion changed during playlist conversion")
+		}
+		set.sidecars[source] = sbi
+	}
+	return rememberPlaylistInputs(set.files, files)
+}
+
+func (set *playlistSources) check(ctx context.Context) error {
+	if err := checkInputs(set.files); err != nil {
+		return err
+	}
+	for source, original := range set.sidecars {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := findSBI(source)
+		if err != nil {
+			return err
+		}
+		if !sameSBI(original, current) {
+			return fmt.Errorf("SBI companion changed during playlist conversion")
+		}
+	}
+	return ctx.Err()
+}
+
+func rememberPlaylistInputs(playlistInputs, discInputs map[string]os.FileInfo) error {
 	for path, info := range discInputs {
 		if before, seen := playlistInputs[path]; seen {
 			if !fileops.SameSnapshot(before, info) {

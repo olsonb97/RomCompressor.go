@@ -104,28 +104,13 @@ func Preflight(ctx context.Context, source, input string, opts Config) error {
 		}
 	case opts.Format == kind.NSZ || opts.Format == kind.XCZ || input == kind.NSZ || input == kind.XCZ:
 		if input == kind.XCZ && opts.Format == kind.Raw || input == kind.Raw && opts.Format == kind.XCZ && ext == ".xci" {
-			return checkSwitchCardHeader(source, input == kind.Raw, opts.MaxOutput)
+			return checkSwitchCardHeader(ctx, source, input == kind.Raw, opts.MaxOutput)
 		}
 		if input == kind.NSZ && opts.Format == kind.Raw {
-			return nil
+			return checkSwitchDirectoryFile(ctx, source, kind.NSZ, 0)
 		}
 		if input == kind.Raw && opts.Format == kind.NSZ && ext == ".nsp" {
-			file, info, err := fileops.OpenRegular(source)
-			if err != nil {
-				return err
-			}
-			defer file.Close()
-			if info.Size() > opts.MaxOutput {
-				return fmt.Errorf("Switch source exceeds the expanded size limit")
-			}
-			var magic [4]byte
-			if _, err := file.ReadAt(magic[:], 0); err != nil {
-				return err
-			}
-			if string(magic[:]) != "PFS0" {
-				return fmt.Errorf("Switch input lacks its PFS0 signature")
-			}
-			return nil
+			return checkSwitchDirectoryFile(ctx, source, kind.NSZ, opts.MaxOutput)
 		}
 	case input == kind.SevenZip && opts.Format == kind.Raw:
 		return nil // Listing requires the engine and is deferred to conversion.

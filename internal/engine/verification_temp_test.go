@@ -43,6 +43,23 @@ func runVerificationTestEngine(engine string) error {
 	}
 	stage := os.Getenv("HOME")
 	switch engine {
+	case "dolphin-convert":
+		for _, name := range []string{"TEMP", "TMP", "TMPDIR"} {
+			if os.Getenv(name) != argument("-u") {
+				return fmt.Errorf("Dolphin %s differs from its private profile", name)
+			}
+		}
+		if os.Args[1] == "convert" {
+			if err := os.WriteFile(filepath.Join(argument("-u"), "cache"), make([]byte, 256), 0600); err != nil {
+				return err
+			}
+			return os.WriteFile(argument("-o"), testfixture.RVZHeader(128), 0600)
+		}
+		if os.Args[1] != "verify" {
+			return errors.New("unexpected Dolphin command")
+		}
+		fmt.Printf("%x\n", sha1.Sum([]byte("generated logical disc")))
+		return nil
 	case "dolphin":
 		stage = argument("-u")
 	case "azahar":
@@ -58,15 +75,22 @@ func runVerificationTestEngine(engine string) error {
 			return fmt.Errorf("engine %s was not redirected to private scratch", name)
 		}
 	}
-	if engine == "nsz" && filepath.Separator == '/' {
+	if engine == "nsz" {
 		homeDir, err := os.Stat(stage)
 		if err != nil {
 			return err
 		}
 		tempDir, err := os.Stat(scratch)
 		if err != nil || !os.SameFile(homeDir, tempDir) {
-			return errors.New("NSZ socket path does not refer to the selected stage")
+			return errors.New("NSZ temp path does not refer to the selected stage")
 		}
+		if err := os.WriteFile(os.Getenv("ROMCOMPRESSOR_TEST_VERIFY_MARKER")+".temp", []byte(scratch), 0600); err != nil {
+			return err
+		}
+	} else if scratch != stage {
+		return errors.New("engine temp path differs from the selected stage")
+	}
+	if engine == "nsz" && filepath.Separator == '/' {
 		dir := filepath.Join(scratch, "pymp-abcdefgh")
 		if err := os.Mkdir(dir, 0700); err != nil {
 			return err
@@ -80,13 +104,8 @@ func runVerificationTestEngine(engine string) error {
 			listener.SetUnlinkOnClose(false)
 		}
 		defer listener.Close()
-		if err := os.WriteFile(os.Getenv("ROMCOMPRESSOR_TEST_VERIFY_MARKER")+".temp", []byte(scratch), 0600); err != nil {
-			return err
-		}
 		// Keep the live socket visible for at least one monitor scan.
 		time.Sleep(200 * time.Millisecond)
-	} else if scratch != stage {
-		return errors.New("engine temp path differs from the selected stage")
 	}
 	if err := os.WriteFile(os.Getenv("ROMCOMPRESSOR_TEST_VERIFY_MARKER"), []byte(stage), 0600); err != nil {
 		return err
@@ -95,7 +114,7 @@ func runVerificationTestEngine(engine string) error {
 	if mode == "limit" {
 		size = 64 << 10
 	}
-	if err := os.WriteFile(filepath.Join(stage, "engine-scratch"), bytes.Repeat([]byte{0x5a}, size), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(scratch, "engine-scratch"), bytes.Repeat([]byte{0x5a}, size), 0600); err != nil {
 		return err
 	}
 	if err := os.WriteFile(os.Getenv("ROMCOMPRESSOR_TEST_VERIFY_MARKER")+".ready", []byte{1}, 0600); err != nil {
@@ -184,7 +203,7 @@ func TestStandaloneVerificationUsesSelectedScratchParent(t *testing.T) {
 			t.Run(engine+"/"+mode, func(t *testing.T) {
 				directory := t.TempDir()
 				parent, fallback := filepath.Join(directory, "selected"), filepath.Join(directory, "default")
-				if engine == "nsz" && filepath.Separator == '/' {
+				if engine == "nsz" {
 					parent = filepath.Join(directory, strings.Repeat("selected", 12))
 				}
 				for _, path := range []string{parent, fallback} {
@@ -260,12 +279,16 @@ func TestStandaloneVerificationUsesSelectedScratchParent(t *testing.T) {
 				if _, err := os.Lstat(string(observed)); !os.IsNotExist(err) {
 					t.Fatalf("verification scratch was not cleaned: %v", err)
 				}
-				if engine == "nsz" && filepath.Separator == '/' {
+				if engine == "nsz" {
 					alias, err := os.ReadFile(marker + ".temp")
 					if err != nil || string(alias) == string(observed) {
-						t.Fatalf("missing short socket path: %v", err)
+						t.Fatalf("missing short NSZ scratch path: %v", err)
 					}
-					if _, err := os.Lstat(filepath.Dir(string(alias))); !os.IsNotExist(err) {
+					removed := string(alias)
+					if filepath.Separator == '/' {
+						removed = filepath.Dir(removed)
+					}
+					if _, err := os.Lstat(removed); !os.IsNotExist(err) {
 						t.Fatalf("short NSZ path survived %s: %v", mode, err)
 					}
 				}
@@ -302,7 +325,7 @@ func verificationTempFixture(t *testing.T, directory, engine string) (string, st
 		frame := append([]byte{0x28, 0xb5, 0x2f, 0xfd, 0, 0, 1, 0x20, 0}, payload...)
 		format, extension, data = kind.Z3DSX, ".z3dsx", testfixture.Z3DSWithFrame("3DSX", frame, nil)
 	case "nsz":
-		format, extension, data = kind.NSZ, ".NSZ", []byte("PFS0generated container")
+		format, extension, data = kind.NSZ, ".NSZ", testfixture.SwitchPackage()
 	}
 	path := filepath.Join(directory, "game"+extension)
 	if err := os.WriteFile(path, data, 0600); err != nil {

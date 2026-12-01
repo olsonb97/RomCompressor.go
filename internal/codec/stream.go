@@ -140,9 +140,9 @@ func decode(ctx context.Context, format string, src io.ReaderAt, size int64, dst
 		return CopyZIPMember(ctx, dst, entry, nil, opts.Progress)
 	case "gzip":
 		reader := contextReaderAt{ReaderAt: src, ctx: ctx}
-		stream := &gzipMembers{ctx: ctx, source: bufio.NewReader(io.NewSectionReader(reader, 0, size))}
-		if err := stream.next(); err != nil {
-			return fmt.Errorf("read GZIP: %w", err)
+		stream, err := openGZIP(ctx, reader, size)
+		if err != nil {
+			return err
 		}
 		defer stream.member.Close()
 		return copyStream(ctx, dst, stream, -1, opts)
@@ -167,6 +167,14 @@ type gzipMembers struct {
 	ctx    context.Context
 	source *bufio.Reader
 	member gzip.Reader
+}
+
+func openGZIP(ctx context.Context, src io.ReaderAt, size int64) (*gzipMembers, error) {
+	stream := &gzipMembers{ctx: ctx, source: bufio.NewReader(io.NewSectionReader(src, 0, size))}
+	if err := stream.next(); err != nil {
+		return nil, fmt.Errorf("read GZIP: %w", err)
+	}
+	return stream, nil
 }
 
 func (r *gzipMembers) next() error {
@@ -248,7 +256,11 @@ type zipMember struct {
 	dataAt  int64
 }
 
-const zipLocalHeaderSize = 30
+const (
+	zipLocalHeaderSize = 30
+	zipEncryptionFlags = 1 | 1<<6 | 1<<13 // Traditional, strong, or masked headers.
+	zipPatchedData     = 1 << 5
+)
 
 type contextReaderAt struct {
 	io.ReaderAt
@@ -295,19 +307,22 @@ func validateZIPDirectory(src io.ReaderAt, size int64) (zipDirectory, error) {
 		if uint64(binary.LittleEndian.Uint16(end[8:])) != directory.entries {
 			return zipDirectory{}, errors.New("ZIP directory counts disagree")
 		}
-		zip64Sentinel := directory.entries == 0xffff || directory.offset == 0xffffffff
-		// Go also checks for a locator when the actual directory size is 65,535.
-		if zip64Sentinel || directory.size == 0xffff {
+		zip64Sentinel := directory.entries == 0xffff || directory.size == 0xffffffff || directory.offset == 0xffffffff
+		// Writers can append a ZIP64 end record even when every value fits
+		// the classic record. Older Go versions also probe at size 65,535.
+		if zip64Sentinel || directory.size == 0xffff || directory.offset+directory.size != uint64(directory.end) {
 			wide, err := readZIP64Directory(src, directory.end)
 			if err != nil {
 				return zipDirectory{}, err
 			}
 			// A classic archive can contain exactly 65,535 entries.
-			if wide == nil && directory.offset == 0xffffffff {
+			if wide == nil && (directory.size == 0xffffffff || directory.offset == 0xffffffff) {
 				return zipDirectory{}, errors.New("missing ZIP64 locator")
 			}
 			if wide != nil {
-				if !zip64Sentinel && (wide.entries != directory.entries || wide.size != directory.size || wide.offset != directory.offset) {
+				if directory.entries != 0xffff && wide.entries != directory.entries ||
+					directory.size != 0xffffffff && wide.size != directory.size ||
+					directory.offset != 0xffffffff && wide.offset != directory.offset {
 					return zipDirectory{}, errors.New("ZIP and ZIP64 directory fields disagree")
 				}
 				directory = *wide
@@ -534,8 +549,11 @@ func verifyZIP(ctx context.Context, src io.ReaderAt, size int64, opts Options) e
 // flags and compressed extent. It verifies directory entries have no payload.
 func (archive *ZIPArchive) ValidateMember(index int) error {
 	entry := archive.File[index]
-	if entry.Flags&1 != 0 {
+	if entry.Flags&zipEncryptionFlags != 0 {
 		return fmt.Errorf("ZIP entry %q is encrypted", entry.Name)
+	}
+	if entry.Flags&zipPatchedData != 0 {
+		return fmt.Errorf("ZIP entry %q requires unsupported patch data", entry.Name)
 	}
 	typ := entry.Mode().Type()
 	switch typ {
@@ -572,7 +590,7 @@ func (archive *ZIPArchive) validateLocalHeader(entry *zip.File, member zipMember
 		return err
 	}
 	flags := binary.LittleEndian.Uint16(header[6:])
-	const layoutFlags = 1 | 1<<3 | 1<<6 | 1<<13
+	const layoutFlags = zipEncryptionFlags | zipPatchedData | 1<<3
 	if binary.LittleEndian.Uint32(header[:]) != 0x04034b50 ||
 		flags&layoutFlags != entry.Flags&layoutFlags ||
 		binary.LittleEndian.Uint16(header[8:]) != entry.Method {

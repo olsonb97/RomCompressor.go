@@ -118,6 +118,65 @@ func TestZIPTreeRoundTrip(t *testing.T) {
 	}
 }
 
+func TestZIP64WithClassicDirectoryValues(t *testing.T) {
+	for _, empty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("empty=%t", empty), func(t *testing.T) {
+			dir := t.TempDir()
+			source := filepath.Join(dir, "forced.zip")
+			writeZIPTreeFixture(t, source, func(w *zip.Writer) error {
+				if empty {
+					return nil
+				}
+				member, err := w.Create("game.bin")
+				if err != nil {
+					return err
+				}
+				_, err = member.Write([]byte("game"))
+				return err
+			})
+			data, err := os.ReadFile(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// As with libarchive's zip:zip64 option, the ordinary end record
+			// still has the real values for a small archive.
+			endAt := len(data) - 22
+			end := data[endAt:]
+			var records [76]byte
+			binary.LittleEndian.PutUint32(records[:], 0x06064b50)
+			binary.LittleEndian.PutUint64(records[4:], 44)
+			binary.LittleEndian.PutUint16(records[12:], 45)
+			binary.LittleEndian.PutUint16(records[14:], 45)
+			count := uint64(binary.LittleEndian.Uint16(end[10:]))
+			binary.LittleEndian.PutUint64(records[24:], count)
+			binary.LittleEndian.PutUint64(records[32:], count)
+			binary.LittleEndian.PutUint64(records[40:], uint64(binary.LittleEndian.Uint32(end[12:])))
+			binary.LittleEndian.PutUint64(records[48:], uint64(binary.LittleEndian.Uint32(end[16:])))
+			binary.LittleEndian.PutUint32(records[56:], 0x07064b50)
+			binary.LittleEndian.PutUint64(records[64:], uint64(endAt))
+			binary.LittleEndian.PutUint32(records[72:], 1)
+			packed := bytes.Join([][]byte{data[:endAt], records[:], end}, nil)
+			if err := os.WriteFile(source, packed, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := Verify(t.Context(), source, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			output := filepath.Join(dir, "restored")
+			if _, err := Convert(t.Context(), source, output, Options{Format: Raw, ExtractAll: true}); err != nil {
+				t.Fatal(err)
+			}
+			if empty {
+				if members, err := os.ReadDir(output); err != nil || len(members) != 0 {
+					t.Fatalf("empty ZIP64 restoration: %v, %v", members, err)
+				}
+			} else if actual, err := os.ReadFile(filepath.Join(output, "game.bin")); err != nil || string(actual) != "game" {
+				t.Fatalf("restored %q, %v", actual, err)
+			}
+		})
+	}
+}
+
 func TestZIPTreeRejectsUnsafePaths(t *testing.T) {
 	for name, entries := range map[string][]string{
 		"traversal":      {"../escaped.bin"},
@@ -215,26 +274,37 @@ func TestZIPTreeRejectsLinkCRCAndExpansion(t *testing.T) {
 
 func TestZIPRejectsUnsupportedMemberMetadata(t *testing.T) {
 	ctx := context.Background()
-	t.Run("encrypted file", func(t *testing.T) {
-		archive := filepath.Join(t.TempDir(), "encrypted.zip")
-		data := []byte("game data")
-		writeZIPTreeFixture(t, archive, func(w *zip.Writer) error {
-			dst, err := w.CreateRaw(&zip.FileHeader{
-				Name: "game.bin", Flags: 1, Method: zip.Store, CRC32: crc32.ChecksumIEEE(data),
-				CompressedSize64: uint64(len(data)), UncompressedSize64: uint64(len(data)),
-			})
-			if err != nil {
+	for _, tc := range []struct {
+		name string
+		flag uint16
+		want string
+	}{
+		{"encrypted file", 1, "encrypted"},
+		{"strong encryption", 1 << 6, "encrypted"},
+		{"masked header", 1 << 13, "encrypted"},
+		{"patched data", 1 << 5, "patch data"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := filepath.Join(t.TempDir(), "archive.zip")
+			data := []byte("game data")
+			writeZIPTreeFixture(t, archive, func(w *zip.Writer) error {
+				dst, err := w.CreateRaw(&zip.FileHeader{
+					Name: "game.bin", Flags: tc.flag, Method: zip.Store, CRC32: crc32.ChecksumIEEE(data),
+					CompressedSize64: uint64(len(data)), UncompressedSize64: uint64(len(data)),
+				})
+				if err != nil {
+					return err
+				}
+				_, err = dst.Write(data)
 				return err
+			})
+			if err := Verify(ctx, archive, Options{}); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q rejection, got %v", tc.want, err)
 			}
-			_, err = dst.Write(data)
-			return err
+			requireZIPTreeBlocked(t, archive, Options{Format: Raw})
+			requireZIPTreeBlocked(t, archive, Options{Format: Raw, ExtractAll: true})
 		})
-		if err := Verify(ctx, archive, Options{}); err == nil || !strings.Contains(err.Error(), "encrypted") {
-			t.Fatalf("expected rejection of encrypted ZIP entry, got %v", err)
-		}
-		requireZIPTreeBlocked(t, archive, Options{Format: Raw})
-		requireZIPTreeBlocked(t, archive, Options{Format: Raw, ExtractAll: true})
-	})
+	}
 	t.Run("directory claiming data", func(t *testing.T) {
 		archive := filepath.Join(t.TempDir(), "invalid-directory.zip")
 		writeZIPTreeFixture(t, archive, func(w *zip.Writer) error {

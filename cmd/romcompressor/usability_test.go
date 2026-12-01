@@ -18,6 +18,41 @@ import (
 	"github.com/olsonb97/romcompressor.go/internal/testfixture"
 )
 
+func TestECMDefaultsKeepDiscImageNames(t *testing.T) {
+	dir := t.TempDir()
+	restored := t.TempDir()
+	for _, extension := range []string{".img", ".bin", ".CDR", ".toast"} {
+		name := "Game" + extension
+		payload := []byte("generated image " + extension)
+		source := filepath.Join(dir, name)
+		if err := os.WriteFile(source, payload, 0600); err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		if code := run(t.Context(), []string{"compress", source, "-f", "ecm"}, io.Discard, &stderr); code != 0 {
+			t.Fatalf("compress %s: %s", name, &stderr)
+		}
+		archive := name + ".ecm"
+		if extension == ".bin" {
+			archive = "Game.ecm" // Established shorthand for a plain BIN.
+		}
+		encoded, err := os.ReadFile(filepath.Join(dir, archive))
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy := filepath.Join(restored, archive)
+		if err := os.WriteFile(copy, encoded, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if code := run(t.Context(), []string{"decompress", copy}, io.Discard, &stderr); code != 0 {
+			t.Fatalf("decompress %s: %s", name, &stderr)
+		}
+		if data, err := os.ReadFile(filepath.Join(restored, name)); err != nil || !bytes.Equal(data, payload) {
+			t.Fatalf("%s restoration: got %q, %v", name, data, err)
+		}
+	}
+}
+
 func TestArchiveWrappingReportsUnusedOptionsAsOneJSONError(t *testing.T) {
 	for _, format := range []string{"zip", "gzip", "7z"} {
 		for _, tc := range []struct {

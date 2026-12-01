@@ -215,6 +215,14 @@ func TestDolphinRoundTripIntegration(t *testing.T) {
 		t.Skip("ROMCOMPRESSOR_DOLPHIN is not set")
 	}
 	dir := t.TempDir()
+	// Exercise Windows paths beyond MAX_PATH, including Dolphin's profile,
+	// staged output and standalone verification scratch.
+	for len([]rune(dir)) < 300 {
+		dir = filepath.Join(dir, "GameCube 日本語 disc images")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	source := filepath.Join(dir, "generated.iso")
 	data := make([]byte, 2<<20)
 	copy(data, "GTEST1")
@@ -244,7 +252,12 @@ func TestDolphinRoundTripIntegration(t *testing.T) {
 			if _, err := romcompressor.Convert(ctx, compressed, restored, limited); err == nil {
 				t.Fatal("restored a disc over the expanded size limit")
 			}
-			if err := romcompressor.Verify(ctx, compressed, opts); err != nil {
+			if format == romcompressor.GCZ {
+				testDamagedGCZ(t, compressed, opts)
+			}
+			verify := opts
+			verify.TempDir = dir
+			if err := romcompressor.Verify(ctx, compressed, verify); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := romcompressor.Convert(ctx, compressed, restored, opts); err != nil {
@@ -254,5 +267,36 @@ func TestDolphinRoundTripIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func testDamagedGCZ(t *testing.T, path string, opts romcompressor.Options) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 32 {
+		t.Fatal("missing GCZ header")
+	}
+	count := int64(binary.LittleEndian.Uint32(data[28:32]))
+	firstChecksum := 32 + count*8
+	if count == 0 || firstChecksum >= int64(len(data)) {
+		t.Fatal("missing GCZ checksum table")
+	}
+	data[firstChecksum] ^= 1
+	damaged := filepath.Join(t.TempDir(), "damaged.gcz")
+	if err := os.WriteFile(damaged, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := romcompressor.Verify(t.Context(), damaged, opts); err == nil || !strings.Contains(err.Error(), "checksum mismatch in block 0") {
+		t.Fatalf("verification of damaged GCZ returned %v", err)
+	}
+	destination := damaged + ".iso"
+	if _, err := romcompressor.Convert(t.Context(), damaged, destination, opts); err == nil || !strings.Contains(err.Error(), "checksum mismatch in block 0") {
+		t.Fatalf("restoration of damaged GCZ returned %v", err)
+	}
+	if _, err := os.Lstat(destination); !os.IsNotExist(err) {
+		t.Fatalf("unexpected restoration output: %v", err)
 	}
 }

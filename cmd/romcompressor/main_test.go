@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	romcompressor "github.com/olsonb97/romcompressor.go"
+	"github.com/olsonb97/romcompressor.go/internal/testfixture"
 )
 
 func TestArgumentsInterspersed(t *testing.T) {
@@ -206,6 +207,9 @@ func TestManifestResolutionAndStrictness(t *testing.T) {
 		`{"jobs":[]}`, `{"jobs":null}`, `null`, `{"jobs":[{}]}`, valid + ` {}`,
 		`{"jobs":[{"source":"game.iso","output":"out.cso","format":"cso","overwrite":true}]}`,
 		`{"jobs":[],"unknown":1}`,
+		strings.TrimSuffix(valid, "}") + "," + strings.TrimPrefix(valid, "{"),
+		strings.TrimSuffix(valid, "}") + `,"extra":null}`,
+		strings.TrimSuffix(valid, "}") + `]`,
 	} {
 		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 			t.Fatal(err)
@@ -213,6 +217,33 @@ func TestManifestResolutionAndStrictness(t *testing.T) {
 		if _, err := readManifest(context.Background(), path); err == nil {
 			t.Fatalf("accepted malformed manifest: %s", content)
 		}
+	}
+}
+
+func TestManifestStopsAtJobLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "jobs.json")
+	const job = `{"source":"disc.iso","output":"disc.cso","format":"cso"}`
+	prefix := `{"jobs":[` + strings.Repeat(job+",", 9999) + job
+	for _, tc := range []struct {
+		name   string
+		suffix string
+	}{
+		{"at limit", "]}"},
+		{"beyond limit", `,{"unexpected":true}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(prefix+tc.suffix), 0600); err != nil {
+				t.Fatal(err)
+			}
+			jobs, err := readManifest(t.Context(), path)
+			if tc.name == "at limit" {
+				if err != nil || len(jobs) != 10000 {
+					t.Fatalf("read %d jobs: %v", len(jobs), err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "10000 jobs") {
+				t.Fatalf("expected the count limit before decoding the extra job, got %v", err)
+			}
+		})
 	}
 }
 
@@ -243,7 +274,7 @@ func TestBatchPartialFailureSingleJSONDocument(t *testing.T) {
 func TestBatchSwitchKeysDoNotAffectUnrelatedJobs(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"game.gba", "source.nsp", "packed.NSZ"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("PFS0"), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), testfixture.SwitchPackage(), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}

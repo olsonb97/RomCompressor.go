@@ -56,7 +56,7 @@ func monitor(ctx context.Context, cancel context.CancelCauseFunc, stage string, 
 			return
 		case <-ticker.C:
 		}
-		if err := scan(ctx, stage, limit, maxEntries, nsz && !finished); err != nil {
+		if err := scan(ctx, stage, limit, maxEntries, !finished, nsz); err != nil {
 			cancel(err)
 			return
 		}
@@ -69,10 +69,29 @@ func monitor(ctx context.Context, cancel context.CancelCauseFunc, stage string, 
 // Scan checks a staging tree in bounded batches with at most one directory open.
 // Engines may remove scratch entries while a scan is in progress.
 func Scan(ctx context.Context, stage string, limit int64, maxEntries int) error {
-	return scan(ctx, stage, limit, maxEntries, false)
+	return scan(ctx, stage, limit, maxEntries, false, false)
 }
 
-func scan(ctx context.Context, stage string, limit int64, maxEntries int, allowNSZListener bool) error {
+func scan(ctx context.Context, stage string, limit int64, maxEntries int, live, nsz bool) error {
+	// A Windows child can transiently refuse enumeration during engine
+	// teardown. Retry the entire bounded scan so a surviving entry still has
+	// to pass every check. Bound the retries per scan, not per entry.
+	err := scanOnce(ctx, stage, limit, maxEntries, live, nsz)
+	for _, delay := range [...]time.Duration{10 * time.Millisecond, 90 * time.Millisecond} {
+		if !scratchAccessError(err) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		err = scanOnce(ctx, stage, limit, maxEntries, live, nsz)
+	}
+	return err
+}
+
+func scanOnce(ctx context.Context, stage string, limit int64, maxEntries int, live, nsz bool) error {
 	count := 1 // Include the staging root.
 	var total int64
 	pending := []string{stage}
@@ -108,7 +127,7 @@ func scan(ctx context.Context, stage string, limit int64, maxEntries int, allowN
 				}
 				info, err := entry.Info()
 				if err != nil {
-					if scratchEntryGone(ctx, filepath.Join(path, entry.Name()), err) {
+					if scratchEntryGone(filepath.Join(path, entry.Name()), err, live) {
 						continue
 					}
 					return err
@@ -122,7 +141,7 @@ func scan(ctx context.Context, stage string, limit int64, maxEntries int, allowN
 					}
 					total += info.Size()
 				default:
-					if allowNSZListener && info.Mode().Type() == os.ModeSocket && isNSZListener(stage, path, entry.Name()) {
+					if live && nsz && info.Mode().Type() == os.ModeSocket && isNSZListener(stage, path, entry.Name()) {
 						continue
 					}
 					return fmt.Errorf("engine created a link or special file")
@@ -145,7 +164,7 @@ func scan(ctx context.Context, stage string, limit int64, maxEntries int, allowN
 		pending[last] = ""
 		pending = pending[:last]
 		if err := scanDirectory(path); err != nil {
-			if path != stage && scratchEntryGone(ctx, path, err) {
+			if path != stage && scratchEntryGone(path, err, live) {
 				continue
 			}
 			return err
@@ -169,27 +188,13 @@ func pythonTempName(name, prefix string) bool {
 	return ok && len(suffix) == 8 && strings.Trim(suffix, "abcdefghijklmnopqrstuvwxyz0123456789_") == ""
 }
 
-func scratchEntryGone(ctx context.Context, path string, err error) bool {
+func scratchEntryGone(path string, err error, live bool) bool {
 	if os.IsNotExist(err) {
 		return true
 	}
-	if runtime.GOOS != "windows" || !os.IsPermission(err) {
+	if !scratchAccessError(err) {
 		return false
 	}
-	// NTFS may report access denied while a scratch entry is being deleted.
-	// Skip it only if a fresh lookup confirms that it disappeared.
-	for _, delay := range [...]time.Duration{0, 10 * time.Millisecond, 90 * time.Millisecond} {
-		if delay > 0 {
-			select {
-			case <-ctx.Done():
-				return false
-			case <-time.After(delay):
-			}
-		}
-		_, statErr := os.Lstat(path)
-		if os.IsNotExist(statErr) {
-			return true
-		}
-	}
-	return false
+	_, statErr := os.Lstat(path)
+	return os.IsNotExist(statErr) || live && scratchDeletePending(path)
 }

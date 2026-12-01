@@ -8,7 +8,9 @@ until you have confirmed the result works in your intended emulator or device.
 
 - **ZIP / gzip:** ZIP accepts a file or directory. Single-member extraction uses
   an explicit destination; `--all` restores the complete ZIP tree, including empty
-  directories. Verification checks all ZIP members by default. Gzip restoration
+  directories. Classic and ZIP64 directories are supported, including ZIP64
+  archives containing small files. Encrypted and patch-data members are unsupported.
+  Verification checks all ZIP members by default. Gzip restoration
   reads concatenated members in order under one output limit. On Unix, ZIP
   creation refuses a literal backslash in a filename. Gzip accepts the file
   and omits its optional filename field in that case.
@@ -22,6 +24,8 @@ until you have confirmed the result works in your intended emulator or device.
   See [PPSSPP's disc format detection](https://github.com/hrydgard/ppsspp/blob/55d87956fcdd5a93b7e0d9129c357cbcf2089f96/Core/FileSystems/BlockDevices.cpp#L251).
 - **ECM:** models recognized aligned CD sectors and preserves every source byte.
   Keep a separate CUE with the original track set. ECM processes one image file.
+  The CLI chooses a name that restores the original disc-image suffix.
+  `Track 01.img` becomes `Track 01.img.ecm`, while `track.bin` becomes `track.ecm`.
 - **WBFS / Nintendo CISO:** creation requires full-sized images and omits only
   all-zero blocks. CISO also accepts GameCube `.gcm` images. Restoration fills
   omitted blocks with zeros; data scrubbed by another tool cannot be recovered.
@@ -112,7 +116,8 @@ PSXPackager is required only for creation.
 
 RVZ, WIA, and GCZ use
 [Dolphin Tool](https://github.com/dolphin-emu/dolphin). Verification compares
-logical disc hashes. Planning, conversion, and verification check the declared
+logical disc hashes and checks every GCZ block's stored Adler-32 checksum.
+Planning, conversion, and verification check the declared
 ISO size against the configured output limit. The disc hash covers logical disc
 data. Inputs with different container bytes or reconstructed padding can share the
 same logical data. Check the target emulator's supported formats.
@@ -120,21 +125,36 @@ same logical data. Check the target emulator's supported formats.
 ## Switch formats
 
 NSZ/XCZ require [NSZ 5.0+](https://github.com/nicoboss/nsz) and an explicit
-`--keys PATH`. The library never searches for keys. Compression restores and
-compares the complete NSP/XCI byte for byte before publication. NSZ 5 reconstructs
+`--keys PATH`. The library never searches for keys. The directory in an NSP or
+NSZ and the root directory in an XCZ can each contain up to 100,000 entries
+and 64 MiB of metadata. Compression restores and compares the complete NSP/XCI
+byte for byte before publication. NSZ 5 reconstructs
 the gamecard header with its root HFS0 at offset `0xf000`. Planning and conversion
 refuse XCI/XCZ files with another root offset or nonzero bytes between the
 512-byte header and that partition, including the gamecard certificate.
-Other differences in reconstructed XCI layouts also prevent publication.
+When creating XCZ, planning checks the first partition's offset, root padding,
+and root hash fields that [NSZ rewrites](https://github.com/nicoboss/nsz/blob/5.0.0/nsz/Fs/Hfs0.py).
+Other differences discovered during the byte comparison also prevent publication.
+Use ZIP to preserve a gamecard image that NSZ cannot reproduce.
+NSZ 5.0 also opens XCI partition entries in reverse order. It can fail to read
+encrypted content if its ticket appears earlier in the entry table, even when
+the supplied keys work with the corresponding NSP. The conversion planner
+does not read keys or predict that failure. [NSZ gamecard reader](https://github.com/nicoboss/nsz/blob/5.0.0/nsz/Fs/Hfs0.py).
 Standalone verification checks the NCA hashes the engine can verify. An
 upstream-generated multi-partition XCZ passed those checks, but NSZ could
 not verify the restored XCI. Restoration failed without publishing that file.
 
 An encrypted NSP and a generated single-partition XCI containing encrypted
 content both round-tripped byte for byte with NSZ 5.0. A retail-layout XCI
-with nonzero certificate-region data was refused. NSZ may stage an input
+with nonzero certificate-region data was refused. Clearing that region in a
+test copy still left partition hashes that NSZ discarded, and standalone NSZ
+restored a different-sized image. NSZ may stage an input
 whose resolved filename lacks the expected lowercase extension. Reserve space
 for the compressed output, private copies, and uncompressed verification output.
+On Windows, the bundled NSZ executable needs a short path to load its runtime.
+For long destinations or verification folders, RomCompressor gives NSZ a short
+path to the same scratch directory. The temporary link normally goes under
+the Windows temporary folder.
 On Linux and macOS, the scratch filesystem must support Unix sockets. For long
 paths, RomCompressor creates a temporary link under `/tmp` so NSZ can open its
 worker socket. The game data stays on the selected filesystem.
@@ -171,8 +191,12 @@ On Windows, `--entry nested/file.bin` also selects the member displayed as
 ## M3U disc sets
 
 M3U compression and restoration create a new playlist plus a new companion folder,
-preserving order and supported SBI files. Restoration accepts CSO/ZSO, RVZ/WIA/GCZ,
-WBFS, Nintendo CISO, Xbox CCI, ECM, single-disc PBP, and supported CD/DVD CHD media.
+preserving order and supported SBI files. Duplicate disc names receive a numeric
+suffix. Long names are shortened when the new extension or suffix needs room.
+If an SBI companion appears or changes during conversion, retry with the complete
+disc set after resolving any destination conflict.
+Restoration accepts CSO/ZSO, RVZ/WIA/GCZ, WBFS, Nintendo CISO, Xbox CCI, ECM,
+single-disc PBP, and supported CD/DVD CHD media.
 PBP and ordinary CD CHD restore as CUE/BIN. Dreamcast GD-ROM CHDs restore as
 GDI and split track files. Image containers restore their individual image.
 ECM restores its selected image without reconstructing a separate CUE.

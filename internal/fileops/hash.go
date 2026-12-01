@@ -3,11 +3,15 @@ package fileops
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
 	"os"
 )
+
+// ErrRestoredBytesDiffer identifies a completed comparison of unequal files.
+var ErrRestoredBytesDiffer = errors.New("verification failed: restored bytes differ from the source")
 
 // CompareFiles compares complete file digests while checking source stability.
 func CompareFiles(ctx context.Context, first, second string) error {
@@ -20,7 +24,7 @@ func CompareFiles(ctx context.Context, first, second string) error {
 		return err
 	}
 	if a != b {
-		return fmt.Errorf("verification failed: restored bytes differ from the source")
+		return ErrRestoredBytesDiffer
 	}
 	return nil
 }

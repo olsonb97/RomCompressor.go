@@ -244,6 +244,7 @@ func TestZIPRejectsLocalHeaderDisagreement(t *testing.T) {
 		{"name", 30, 1},
 		{"encryption flag", 6, 1},
 		{"descriptor flag", 6, 8},
+		{"patch data flag", 6, 1 << 5},
 		{"compression method", 8, 8},
 		{"checksum", 14, 1},
 		{"compressed size", 18, 1},
@@ -912,5 +913,10 @@ func TestZIPDirectoryExactly65535Bytes(t *testing.T) {
 	binary.LittleEndian.PutUint32(wideEnd[16:], 0xffffffff)
 	if err := Verify(context.Background(), "zip", bytes.NewReader(withLocator), int64(len(withLocator)), Options{}); err != nil {
 		t.Fatal(err)
+	}
+	// One sentinel does not make contradictory non-sentinel values valid.
+	binary.LittleEndian.PutUint32(wideEnd[12:], 100)
+	if _, err := OpenZIP(context.Background(), bytes.NewReader(withLocator), int64(len(withLocator))); err == nil {
+		t.Fatal("accepted conflicting classic and ZIP64 directory sizes")
 	}
 }

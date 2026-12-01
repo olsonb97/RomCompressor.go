@@ -55,6 +55,26 @@ func findDiscSidecar(source, output string) (*discSidecar, error) {
 	return sidecar, nil
 }
 
+func sameSBI(first, second *discSidecar) bool {
+	if first == nil || second == nil {
+		return first == second
+	}
+	return fileops.SameSnapshot(first.info, second.info)
+}
+
+// A sidecar can arrive after the initial collision check even if neither
+// disc had one when conversion started.
+func (s *discSidecar) recheck(source, output string) error {
+	current, err := findDiscSidecar(source, output)
+	if err != nil {
+		return err
+	}
+	if !sameSBI(s, current) || s != nil && s.sharedPath != current.sharedPath {
+		return errors.New("SBI companion changed during conversion")
+	}
+	return nil
+}
+
 func findSBI(disc string) (*discSidecar, error) {
 	stem := strings.TrimSuffix(disc, filepath.Ext(disc))
 	var found *discSidecar
