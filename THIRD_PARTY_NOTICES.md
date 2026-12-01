@@ -2,7 +2,7 @@
 
 ## github.com/pierrec/lz4/v4
 
-Version v4.1.27, BSD-3-Clause. Used for native ZSO and Xbox CCI block compression.
+Version v4.1.34, BSD-3-Clause. Used for native ZSO and Xbox CCI block compression.
 Source https://github.com/pierrec/lz4
 
 Copyright (c) 2015, Pierre Curto
